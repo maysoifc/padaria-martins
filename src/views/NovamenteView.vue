@@ -8,6 +8,7 @@ const router = useRouter();
 
 const pedidos = ref([]);
 const carregando = ref(true);
+const erro = ref("");
 const tentativasImagem = ref({});
 
 const API_BASE = (
@@ -23,13 +24,15 @@ const imagensLocais = import.meta.glob("../assets/img/*", {
   import: "default",
 });
 
-// Normaliza imagens locais, relativas e externas.
+// ======================================================
+// IMAGENS
+// ======================================================
+
 const normalizarUrl = (imagem) => {
   if (!imagem) return null;
 
   let valor = imagem;
 
-  // Algumas APIs retornam a imagem como objeto.
   if (typeof valor === "object" && valor !== null) {
     valor =
       valor.secure_url ||
@@ -45,15 +48,10 @@ const normalizarUrl = (imagem) => {
 
   valor = valor.trim();
 
-  if (
-    !valor ||
-    valor === "null" ||
-    valor === "undefined"
-  ) {
+  if (!valor || valor === "null" || valor === "undefined") {
     return null;
   }
 
-  // Procura primeiro pelo nome entre as imagens locais.
   const nomeArquivo = valor.split("/").pop()?.split("?")[0];
 
   const caminhoLocal = Object.keys(imagensLocais).find(
@@ -66,12 +64,14 @@ const normalizarUrl = (imagem) => {
     return imagensLocais[caminhoLocal];
   }
 
-  // URL externa ou endereço completo.
+  if (valor.startsWith("//")) {
+    return `https:${valor}`;
+  }
+
   if (/^https?:\/\//i.test(valor)) {
     try {
       const url = new URL(valor);
 
-      // Corrige endereços antigos de desenvolvimento.
       if (
         url.hostname === "localhost" ||
         url.hostname === "127.0.0.1"
@@ -85,21 +85,13 @@ const normalizarUrl = (imagem) => {
     }
   }
 
-  // URL iniciada com //.
-  if (valor.startsWith("//")) {
-    return `https:${valor}`;
-  }
-
-  // Caminho absoluto da mídia.
   if (valor.startsWith("/")) {
     return `${API_ORIGIN}${valor}`;
   }
 
-  // Caminho relativo da mídia.
   return `${API_ORIGIN}/${valor.replace(/^\/+/, "")}`;
 };
 
-// Obtém todas as possibilidades de imagem do produto.
 const obterFontesImagem = (produto) => {
   if (!produto) return [];
 
@@ -123,67 +115,194 @@ const obterFontesImagem = (produto) => {
   return [...new Set(urls)];
 };
 
-const carregarPedidos = () => {
+// ======================================================
+// NORMALIZAÇÃO DA RESPOSTA DA API
+// ======================================================
+
+const extrairLista = (dados) => {
+  if (Array.isArray(dados)) return dados;
+
+  if (Array.isArray(dados?.results)) {
+    return dados.results;
+  }
+
+  if (Array.isArray(dados?.compras)) {
+    return dados.compras;
+  }
+
+  if (Array.isArray(dados?.pedidos)) {
+    return dados.pedidos;
+  }
+
+  return [];
+};
+
+const obterItensPedido = (pedido) => {
+  const possibilidades = [
+    pedido?.itens,
+    pedido?.items,
+    pedido?.itens_compra,
+    pedido?.itensCompra,
+    pedido?.produtos,
+  ];
+
+  return possibilidades.find(Array.isArray) || [];
+};
+
+const normalizarItem = (item) => {
+  if (!item || typeof item !== "object") return null;
+
+  const produtoRelacionado =
+    item.produto_dados ||
+    item.produto_info ||
+    item.produtoDados ||
+    (typeof item.produto === "object" ? item.produto : null);
+
+  const produto = produtoRelacionado || item;
+
+  const idProduto =
+    produto.idProduto ??
+    produto.id_produto ??
+    produto.id ??
+    item.produto_id ??
+    item.idProduto ??
+    (typeof item.produto === "number" || typeof item.produto === "string"
+      ? item.produto
+      : null);
+
+  const nome =
+    produto.nome ||
+    produto.nome_produto ||
+    item.nome_produto ||
+    item.nome ||
+    "Produto";
+
+  const preco =
+    produto.preco ??
+    produto.preco_atual ??
+    item.preco_unitario ??
+    item.precoUnitario ??
+    item.preco ??
+    item.valor_unitario ??
+    0;
+
+  const produtoNormalizado = {
+    ...item,
+    ...produto,
+    idProduto,
+    nome,
+    preco,
+  };
+
+  produtoNormalizado.fontesImagem =
+    obterFontesImagem(produtoNormalizado);
+
+  return produtoNormalizado;
+};
+
+// ======================================================
+// CARREGAR COMPRAS DO BANCO DE DADOS
+// ======================================================
+
+const carregarPedidos = async () => {
   carregando.value = true;
+  erro.value = "";
+  pedidos.value = [];
 
   try {
-    const salvo = localStorage.getItem("historicoCompras");
-    const dados = salvo ? JSON.parse(salvo) : [];
+    const token = localStorage.getItem("token");
 
-    pedidos.value = Array.isArray(dados) ? dados : [];
+    if (!token) {
+      throw new Error(
+        "Você precisa entrar na sua conta para visualizar suas compras."
+      );
+    }
+
+    const resposta = await fetch(`${API_BASE}/compras/`, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "application/json",
+      },
+    });
+
+    if (resposta.status === 401 || resposta.status === 403) {
+      throw new Error(
+        "Sua sessão expirou. Entre novamente na sua conta."
+      );
+    }
+
+    if (!resposta.ok) {
+      throw new Error(
+        `Não foi possível carregar suas compras. Erro ${resposta.status}.`
+      );
+    }
+
+    const dados = await resposta.json();
+    const compras = extrairLista(dados);
+
+    pedidos.value = compras.filter((pedido) => {
+      const status = String(pedido.status || "")
+        .trim()
+        .toLowerCase();
+
+      return (
+        status !== "cancelado" &&
+        status !== "cancelada" &&
+        status !== "cancelled" &&
+        pedido.cancelado !== true
+      );
+    });
   } catch (error) {
-    console.error("Erro ao carregar histórico:", error);
-    pedidos.value = [];
+    console.error("Erro ao carregar compras:", error);
+    erro.value =
+      error.message || "Ocorreu um erro ao carregar suas compras.";
   } finally {
     carregando.value = false;
   }
 };
 
-// Organiza os produtos sem duplicar os que já foram comprados.
+// ======================================================
+// PRODUTOS ÚNICOS
+// ======================================================
+
 const produtosUnicos = computed(() => {
   const mapa = new Map();
 
   for (const pedido of pedidos.value) {
-    if (!Array.isArray(pedido.itens)) continue;
+    const itens = obterItensPedido(pedido);
 
-    for (const item of pedido.itens) {
-      const id = item.idProduto ?? item.id ?? item.nome;
+    for (const item of itens) {
+      const produto = normalizarItem(item);
 
-      if (id == null || String(id).trim() === "") continue;
+      if (!produto || produto.idProduto == null) continue;
 
-      const chave = String(id);
+      const chave = String(produto.idProduto);
 
-      if (mapa.has(chave)) continue;
-
-      const fontesImagem = obterFontesImagem(item);
-
-      mapa.set(chave, {
-        ...item,
-        idProduto: item.idProduto ?? item.id,
-        fontesImagem,
-      });
+      // Evita repetir produtos comprados em pedidos diferentes.
+      if (!mapa.has(chave)) {
+        mapa.set(chave, produto);
+      }
     }
   }
 
   return [...mapa.values()];
 });
 
-// Retorna a imagem atual de cada produto.
+// ======================================================
+// CONTROLE DAS IMAGENS
+// ======================================================
+
 const obterImagemAtual = (produto) => {
-  const chave = String(
-    produto.idProduto ?? produto.id ?? produto.nome
-  );
+  const chave = String(produto.idProduto);
 
   const indice = tentativasImagem.value[chave] || 0;
 
   return produto.fontesImagem?.[indice] || null;
 };
 
-// Se uma imagem falhar, tenta a próxima fonte.
 const esconderImagem = (produto) => {
-  const chave = String(
-    produto.idProduto ?? produto.id ?? produto.nome
-  );
+  const chave = String(produto.idProduto);
 
   const indiceAtual = tentativasImagem.value[chave] || 0;
 
@@ -192,6 +311,10 @@ const esconderImagem = (produto) => {
     [chave]: indiceAtual + 1,
   };
 };
+
+// ======================================================
+// FORMATAÇÃO
+// ======================================================
 
 const formatarPreco = (valor) => {
   const numero = Number(valor);
@@ -204,6 +327,10 @@ const formatarPreco = (valor) => {
     }
   );
 };
+
+// ======================================================
+// NAVEGAÇÃO
+// ======================================================
 
 const voltar = () => {
   if (window.history.state?.back) {
@@ -263,13 +390,36 @@ onMounted(carregarPedidos);
       </div>
 
       <section
+        v-else-if="erro"
+        class="estado-vazio"
+        role="alert"
+      >
+        <div class="vazio-icone">
+          <i class="fa-solid fa-circle-exclamation"></i>
+        </div>
+
+        <h2>Não foi possível carregar suas compras</h2>
+
+        <p>{{ erro }}</p>
+
+        <button
+          type="button"
+          class="botao-menu"
+          @click="carregarPedidos"
+        >
+          <i class="fa-solid fa-rotate"></i>
+          Tentar novamente
+        </button>
+      </section>
+
+      <section
         v-else-if="produtosUnicos.length"
         class="produtos-lista"
         aria-label="Produtos comprados anteriormente"
       >
         <article
           v-for="produto in produtosUnicos"
-          :key="produto.idProduto ?? produto.id ?? produto.nome"
+          :key="produto.idProduto"
           class="produto-card"
         >
           <div
