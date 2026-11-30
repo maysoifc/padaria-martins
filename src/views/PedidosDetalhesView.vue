@@ -1,4 +1,3 @@
-
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRouter, useRoute } from "vue-router";
@@ -146,6 +145,7 @@ const extrairLista = (dados) => {
   if (Array.isArray(dados?.avaliacoes)) return dados.avaliacoes;
   if (Array.isArray(dados?.compras)) return dados.compras;
   if (Array.isArray(dados?.produtos)) return dados.produtos;
+  if (Array.isArray(dados?.favoritos)) return dados.favoritos;
 
   return [];
 };
@@ -382,61 +382,115 @@ const carregarAvaliacoes = async () => {
 };
 
 // =========================================================
-// FAVORITOS
+// FAVORITOS — PERSISTIDOS POR USUÁRIO NO BACKEND
 // =========================================================
+
+// A API /favoritos/ retorna os registros da tabela Favorito.
+// Cada registro possui seu próprio ID e os dados do produto
+// dentro de produto_dados (conforme FavoritoSerializer).
+
+const normalizarFavorito = (registro) => {
+  const produto =
+    registro?.produto_dados ||
+    registro?.produto_info ||
+    registro?.produto_detalhe ||
+    (registro?.produto && typeof registro.produto === "object"
+      ? registro.produto
+      : null);
+
+  if (!produto) return null;
+
+  const id = idProduto(produto);
+
+  if (id === null) return null;
+
+  return {
+    ...produto,
+    idProduto: id,
+    _favoritoId: registro?.id ?? registro?.idFavorito ?? null,
+  };
+};
 
 const carregarFavoritos = async () => {
   carregandoFavoritos.value = true;
 
   try {
-    if (!obterToken()) {
+    const token = obterToken();
+
+    if (!token) {
       favoritos.value = [];
       return;
     }
 
-    const response = await fetch(`${API_URL}/produtos/`, {
+    // Busca somente os favoritos vinculados à conta autenticada.
+    const response = await fetch(`${API_URL}/favoritos/`, {
       method: "GET",
       headers: obterHeaders(),
     });
 
     const dados = await lerResposta(response);
 
-    favoritos.value = extrairLista(dados).filter(
-      (produto) => produto.favorito === true,
-    );
+    favoritos.value = extrairLista(dados)
+      .map(normalizarFavorito)
+      .filter(Boolean);
   } catch (error) {
-    console.error("Erro ao carregar favoritos:", error);
+    console.error("Erro ao carregar favoritos da conta:", error);
     favoritos.value = [];
+
+    window.alert(
+      error.message ||
+        "Não foi possível carregar seus favoritos. Verifique sua conexão e tente novamente."
+    );
   } finally {
     carregandoFavoritos.value = false;
   }
 };
 
 const removerFavorito = async (produto) => {
-  const id = idProduto(produto);
+  const produtoId = idProduto(produto);
+  const favoritoId = produto?._favoritoId;
 
-  if (id === null || !obterToken()) return;
+  if (produtoId === null) {
+    window.alert("Não foi possível identificar este produto.");
+    return;
+  }
+
+  if (!obterToken()) {
+    window.alert("Entre na sua conta para gerenciar seus favoritos.");
+    return;
+  }
 
   try {
-    const response = await fetch(
-      `${API_URL}/produtos/${id}/favorito/`,
-      {
-        method: "PATCH",
-        headers: obterHeaders(true),
-        body: JSON.stringify({ favorito: false }),
-      },
-    );
+    let response;
+
+    if (favoritoId !== null && favoritoId !== undefined) {
+      // Remove o registro Favorito pertencente ao usuário autenticado.
+      response = await fetch(`${API_URL}/favoritos/${favoritoId}/`, {
+        method: "DELETE",
+        headers: obterHeaders(),
+      });
+    } else {
+      // Compatibilidade com registros sem ID exposto pelo serializer.
+      response = await fetch(
+        `${API_URL}/produtos/${produtoId}/favorito/`,
+        {
+          method: "PATCH",
+          headers: obterHeaders(true),
+          body: JSON.stringify({ favorito: false }),
+        }
+      );
+    }
 
     await lerResposta(response);
 
     favoritos.value = favoritos.value.filter(
-      (item) => String(idProduto(item)) !== String(id),
+      (item) => String(idProduto(item)) !== String(produtoId)
     );
   } catch (error) {
     console.error("Erro ao remover favorito:", error);
 
     window.alert(
-      error.message || "Não foi possível remover o favorito.",
+      error.message || "Não foi possível remover o favorito."
     );
   }
 };

@@ -29,17 +29,27 @@ const imagensLocais = import.meta.glob("../assets/img/*", {
   import: "default",
 });
 
+// ======================================================
+// IMAGENS
+// ======================================================
+
 const normalizarImagem = (imagem) => {
   if (!imagem) return "";
 
   const valor = String(imagem).trim();
 
-  if (!valor || valor === "null" || valor === "undefined") {
+  if (
+    !valor ||
+    valor === "null" ||
+    valor === "undefined"
+  ) {
     return "";
   }
 
-  // Procura uma imagem local pelo nome do arquivo.
-  const nomeArquivo = valor.split("/").pop()?.split("?")[0];
+  const nomeArquivo = valor
+    .split("/")
+    .pop()
+    ?.split("?")[0];
 
   const caminhoLocal = Object.keys(imagensLocais).find(
     (arquivo) =>
@@ -51,7 +61,6 @@ const normalizarImagem = (imagem) => {
     return imagensLocais[caminhoLocal];
   }
 
-  // Imagens externas ou URLs completas.
   if (/^(https?:\/\/|data:|blob:)/i.test(valor)) {
     try {
       const url = new URL(valor);
@@ -69,7 +78,6 @@ const normalizarImagem = (imagem) => {
     }
   }
 
-  // Caminho absoluto ou relativo da API.
   if (valor.startsWith("/")) {
     return `${API_ORIGIN}${valor}`;
   }
@@ -98,58 +106,250 @@ watch(
   }
 );
 
+// ======================================================
+// AUTENTICAÇÃO
+// ======================================================
+
+const obterToken = () => {
+  return localStorage.getItem("token");
+};
+
+// ======================================================
+// IDENTIFICADOR DO PRODUTO
+// ======================================================
+
+const obterIdProduto = (produto) => {
+  return (
+    produto?.idProduto ??
+    produto?.produto?.idProduto ??
+    produto?.produto?.id ??
+    produto?.id ??
+    null
+  );
+};
+
+// ======================================================
+// CONSULTAR HISTÓRICO DA CONTA
+// ======================================================
+
+const carregarHistoricoCompras = async (token) => {
+  const resposta = await fetch(`${API_URL}/compras/`, {
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    },
+  });
+
+  if (resposta.status === 401 || resposta.status === 403) {
+    throw new Error(
+      "Sua sessão expirou. Entre novamente na sua conta."
+    );
+  }
+
+  if (!resposta.ok) {
+    throw new Error(
+      "Não foi possível consultar seu histórico de compras."
+    );
+  }
+
+  const dados = await resposta.json();
+
+  if (Array.isArray(dados)) {
+    return dados;
+  }
+
+  if (Array.isArray(dados.results)) {
+    return dados.results;
+  }
+
+  if (Array.isArray(dados.compras)) {
+    return dados.compras;
+  }
+
+  return [];
+};
+
+// ======================================================
+// LOCALIZAR PRODUTO NO HISTÓRICO
+// ======================================================
+
+const localizarCompraAnterior = (compras, idProduto) => {
+  const comprasOrdenadas = [...compras].sort((a, b) => {
+    const dataA = new Date(
+      a.criado_em || a.data || 0
+    ).getTime();
+
+    const dataB = new Date(
+      b.criado_em || b.data || 0
+    ).getTime();
+
+    return dataB - dataA;
+  });
+
+  for (const compra of comprasOrdenadas) {
+    if (
+      compra.status === "cancelado" ||
+      compra.status === "cancelada"
+    ) {
+      continue;
+    }
+
+    const itens =
+      compra.itens ||
+      compra.itens_compra ||
+      compra.produtos ||
+      [];
+
+    if (!Array.isArray(itens)) continue;
+
+    for (const item of itens) {
+      const idItem =
+        item.idProduto ??
+        item.produto_id ??
+        item.produto?.idProduto ??
+        item.produto?.id;
+
+      if (String(idItem) === String(idProduto)) {
+        return {
+          item,
+          compra,
+        };
+      }
+    }
+  }
+
+  return null;
+};
+
+// ======================================================
+// ADICIONAR AO CARRINHO
+// ======================================================
+
+const adicionarAoCarrinho = (produto, quantidade) => {
+  let carrinho = [];
+
+  try {
+    const dados = JSON.parse(
+      localStorage.getItem("carrinho") || "[]"
+    );
+
+    if (Array.isArray(dados)) {
+      carrinho = dados;
+    }
+  } catch {
+    carrinho = [];
+  }
+
+  const idProduto = obterIdProduto(produto);
+
+  const itemExistente = carrinho.find(
+    (item) =>
+      String(
+        item.idProduto ?? item.id
+      ) === String(idProduto)
+  );
+
+  if (itemExistente) {
+    itemExistente.quantidade =
+      Number(itemExistente.quantidade || 1) +
+      quantidade;
+  } else {
+    carrinho.push({
+      ...produto,
+      idProduto,
+      quantidade,
+    });
+  }
+
+  localStorage.setItem(
+    "carrinho",
+    JSON.stringify(carrinho)
+  );
+
+  window.dispatchEvent(
+    new CustomEvent("carrinho-atualizado", {
+      detail: { carrinho },
+    })
+  );
+};
+
+// ======================================================
+// COMPRAR NOVAMENTE
+// ======================================================
+
 const comprarNovamente = async () => {
   if (!props.produto || carregando.value) return;
 
-  const idProduto =
-    props.produto.idProduto ?? props.produto.id;
+  const idProduto = obterIdProduto(props.produto);
 
   if (idProduto == null) {
-    console.error("Produto sem identificador:", props.produto);
+    console.error(
+      "Produto sem identificador:",
+      props.produto
+    );
+    return;
+  }
+
+  const token = obterToken();
+
+  if (!token) {
+    alert("Entre na sua conta para consultar suas compras anteriores.");
+    router.push({ name: "login" });
     return;
   }
 
   carregando.value = true;
 
   try {
-    let carrinho = [];
+    // O histórico é consultado no backend.
+    const compras = await carregarHistoricoCompras(token);
 
-    try {
-      const dados = JSON.parse(
-        localStorage.getItem("carrinho") || "[]"
+    // Confirma que o produto pertence ao histórico da conta.
+    const compraAnterior = localizarCompraAnterior(
+      compras,
+      idProduto
+    );
+
+    if (!compraAnterior) {
+      alert(
+        "Este produto não foi encontrado no histórico de compras da sua conta."
       );
-
-      if (Array.isArray(dados)) {
-        carrinho = dados;
-      }
-    } catch {
-      carrinho = [];
+      return;
     }
 
-    const itemExistente = carrinho.find(
-      (item) =>
-        String(item.idProduto ?? item.id) === String(idProduto)
+    const quantidadeAnterior = Number(
+      compraAnterior.item.quantidade || 1
     );
 
-    if (itemExistente) {
-      itemExistente.quantidade =
-        Number(itemExistente.quantidade || 1) + 1;
-    } else {
-      carrinho.push({
-        ...props.produto,
-        idProduto,
-        quantidade: 1,
-      });
-    }
+    const quantidade = (
+      Number.isInteger(quantidadeAnterior) &&
+      quantidadeAnterior > 0
+    )
+      ? quantidadeAnterior
+      : 1;
 
-    localStorage.setItem(
-      "carrinho",
-      JSON.stringify(carrinho)
+    // Adiciona ao carrinho atual.
+    adicionarAoCarrinho(
+      props.produto,
+      quantidade
     );
 
-    await router.push({ name: "carrinho" });
+    await router.push({
+      name: "carrinho",
+    });
+
   } catch (error) {
-    console.error("Erro ao comprar novamente:", error);
+    console.error(
+      "Erro ao comprar novamente:",
+      error
+    );
+
+    alert(
+      error.message ||
+      "Não foi possível realizar esta operação."
+    );
+
   } finally {
     carregando.value = false;
   }
@@ -189,15 +389,20 @@ const comprarNovamente = async () => {
     </div>
 
     <span class="icone-carrinho">
-      <i class="fa-solid fa-cart-plus"></i>
+      <i
+        class="fa-solid"
+        :class="carregando ? 'fa-spinner fa-spin' : 'fa-cart-plus'"
+      ></i>
     </span>
 
     <span class="texto-botao">
       <strong>
-        {{ carregando ? "Adicionando..." : "Comprar novamente" }}
+        {{ carregando ? "Consultando compra..." : "Comprar novamente" }}
       </strong>
 
-      <small>Adicionar ao carrinho</small>
+      <small>
+        {{ carregando ? "Aguarde um momento" : "Adicionar ao carrinho" }}
+      </small>
     </span>
 
     <i class="fa-solid fa-arrow-right seta"></i>
